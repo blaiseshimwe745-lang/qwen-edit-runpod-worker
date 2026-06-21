@@ -70,13 +70,18 @@ def _load():
         return
     _say(f"Loading {MODEL_ID} ...")
     try:
-        # Try the dedicated edit pipeline first.
+        # Qwen-Image-Edit-2511 REQUIRES the Plus pipeline (multi-image edit).
+        # The old QwenImageEditPipeline mis-loads 2511 → weak edits.
         try:
-            from diffusers import QwenImageEditPipeline as PipeClass
-            _say("Using QwenImageEditPipeline")
+            from diffusers import QwenImageEditPlusPipeline as PipeClass
+            _say("Using QwenImageEditPlusPipeline (correct for 2511)")
         except Exception:
-            from diffusers import DiffusionPipeline as PipeClass
-            _say("Falling back to DiffusionPipeline")
+            try:
+                from diffusers import QwenImageEditPipeline as PipeClass
+                _say("WARN: Plus pipeline unavailable, using QwenImageEditPipeline")
+            except Exception:
+                from diffusers import DiffusionPipeline as PipeClass
+                _say("WARN: falling back to DiffusionPipeline")
 
         p = PipeClass.from_pretrained(
             MODEL_ID,
@@ -130,8 +135,8 @@ def handler(event):
         if image is None:
             return {"error": "missing 'image' (data URL or https URL)"}
 
-        negative_prompt = inp.get("negative_prompt") or None
-        steps = int(inp.get("num_inference_steps", 30))
+        negative_prompt = inp.get("negative_prompt") or " "
+        steps = int(inp.get("num_inference_steps", 40))   # 2511 default
         cfg = float(inp.get("true_cfg_scale", 4.0))
         num_images = max(1, min(int(inp.get("num_images", 1)), 4))
         seed = inp.get("seed")
@@ -140,20 +145,24 @@ def handler(event):
         seed = int(seed)
         gen = torch.Generator(device="cuda").manual_seed(seed)
 
-        # Try a few common kwarg combos to handle pipeline API drift
+        # Qwen-Image-Edit-2511 (Plus) expects image as a LIST + guidance_scale=1.0
         call_kwargs = dict(
-            image=image,
+            image=[image],
             prompt=prompt,
             negative_prompt=negative_prompt,
             num_inference_steps=steps,
+            true_cfg_scale=cfg,
+            guidance_scale=1.0,
             num_images_per_prompt=num_images,
             generator=gen,
         )
-        # true_cfg_scale is Qwen-specific; pipeline may accept guidance_scale instead
         try:
-            result = pipe(true_cfg_scale=cfg, **call_kwargs)
+            result = pipe(**call_kwargs)
         except TypeError:
-            result = pipe(guidance_scale=cfg, **call_kwargs)
+            # Fallback for older pipeline signatures (single image, no guidance_scale)
+            call_kwargs["image"] = image
+            call_kwargs.pop("guidance_scale", None)
+            result = pipe(**call_kwargs)
 
         images = [_img_to_data(im) for im in result.images]
         return {
